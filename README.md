@@ -1,6 +1,56 @@
 # Night Watch — real-time fraud rule engine
 
-\One HTTP service: `GET /health` and `POST /decide`.
+[![tests](https://github.com/rafsan0079/night-watch-fraud-engine/actions/workflows/tests.yml/badge.svg)](https://github.com/rafsan0079/night-watch-fraud-engine/actions/workflows/tests.yml)
+
+A real-time bank fraud rule engine for the Byte City AI Hackathon (RUET CSE Fest 2K27), Mission 01.
+One HTTP service, `GET /health` and `POST /decide`, that keeps every night's ledger right while
+events arrive late, twice or out of order, and runs fraud rules that the risk desk writes in **plain English**.
+
+**Live:** https://night-watch-production-703d2670.up.railway.app
+([health](https://night-watch-production-703d2670.up.railway.app/health) ·
+[API docs](https://night-watch-production-703d2670.up.railway.app/docs))
+
+## Results
+
+| Check | Result |
+|---|---|
+| Automated tests (`pytest`) | 77 passing, no API key needed |
+| Night 0 replay (official practice night) | 7/7 responses exact, locally and on the live service |
+| Night 0 with the offline parser only | 7/7: every rule compiled with no AI call |
+| 5 nights replayed at once on the live service | 5 × 7/7 |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    G[Grader] -->|POST /decide| V[Validation<br/>400 errors]
+    V --> S[Session<br/>per night]
+    S --> O[Reorder by seq<br/>gap timeout · duplicates]
+    O --> P{Event type}
+    P -->|money in| C[Credit · APPROVE]
+    P -->|money out| F[Frozen? → Funds? → Rules → Hold capacity → Freeze]
+    P -->|rules| R[Hybrid compiler]
+    R --> K[(Cache)]
+    R --> X[Offline parser]
+    R --> L[Claude fallback]
+    F --> A[Apply · store · respond]
+```
+
+### Rules in plain English → exact rules
+
+The desk speaks a rule; the offline parser turns it into the rule language with no AI call:
+
+> If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM
+> was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest.
+
+```json
+{ "when": { "all": [
+    { "fact": "f.failed_logins_45m",   "op": "gte", "value": 2 },
+    { "fact": "f.mins_since_sim_swap", "op": "lte", "value": 60 } ] },
+  "decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": false, "stop": false }
+```
+
+If the parser can't account for every word, it refuses rather than guess, and the text goes to Claude.
 
 ## Layout
 
@@ -60,6 +110,8 @@ Test:
 .venv/bin/python tests/replay.py ../Night_Watch_Night_0.json http://127.0.0.1:8000
 ```
 
+GitHub Actions runs the tests on every push. The replay needs the contest's Night 0 file, which is not in this repo.
+
 Settings (environment variables):
 
 | Variable | Default | What it sets |
@@ -74,4 +126,7 @@ Settings (environment variables):
 
 ## Deploy
 
-Use any host that runs a Docker container with **one always-on instance**. A host that sleeps when idle loses the in-memory nights and may miss the 8-second limit after waking. `render.yaml` sets up an always-on Render service. Set `ANTHROPIC_API_KEY` as a secret on the host.
+Use any host that runs a Docker container with **one always-on instance**. A host that sleeps when idle loses the in-memory nights and may miss the 8-second limit after waking. Set `ANTHROPIC_API_KEY` as a secret on the host to turn on the Claude fallback.
+
+- **Railway** (live deployment): `railway.json` builds the `Dockerfile`, checks `/health`, runs one replica and never sleeps.
+- **Render**: `render.yaml` sets up an always-on service.
