@@ -1,7 +1,6 @@
 # Night Watch — real-time fraud rule engine
 
-Submission for the Byte City AI Hackathon (RUET CSE Fest 2K27), Mission 01.
-One HTTP service: `GET /health` and `POST /decide`.
+\One HTTP service: `GET /health` and `POST /decide`.
 
 ## Layout
 
