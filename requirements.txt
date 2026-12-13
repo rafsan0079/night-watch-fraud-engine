@@ -1,0 +1,3 @@
+fastapi==0.168.0
+uvicorn[standard]
+anthropic==2.20.0
