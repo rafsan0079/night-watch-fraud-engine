@@ -2,9 +2,9 @@
 
 [![tests](https://github.com/rafsan0079/night-watch-fraud-engine/actions/workflows/tests.yml/badge.svg)](https://github.com/rafsan0079/night-watch-fraud-engine/actions/workflows/tests.yml)
 
-A real-time bank fraud rule engine for the Byte City AI Hackathon (RUET CSE Fest 2K27), Mission 01.
+A real-time bank fraud rule engine.
 One HTTP service, `GET /health` and `POST /decide`, that keeps every night's ledger right while
-events arrive late, twice or out of order, and runs fraud rules that the risk desk writes in **plain English**.
+events arrive late, twice or out of order, and runs fraud rules that a bank's risk team writes in **plain English**.
 
 **Live:** https://night-watch-production-703d2670.up.railway.app
 ([health](https://night-watch-production-703d2670.up.railway.app/health) ·
@@ -15,15 +15,15 @@ events arrive late, twice or out of order, and runs fraud rules that the risk de
 | Check | Result |
 |---|---|
 | Automated tests (`pytest`) | 77 passing, no API key needed |
-| Night 0 replay (official practice night) | 7/7 responses exact, locally and on the live service |
-| Night 0 with the offline parser only | 7/7: every rule compiled with no AI call |
+| Sample night replay | 7/7 responses exact, locally and on the live service |
+| Sample night with the offline parser only | 7/7: every rule compiled with no AI call |
 | 5 nights replayed at once on the live service | 5 × 7/7 |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    G[Grader] -->|POST /decide| V[Validation<br/>400 errors]
+    G[Client] -->|POST /decide| V[Validation<br/>400 errors]
     V --> S[Session<br/>per night]
     S --> O[Reorder by seq<br/>gap timeout · duplicates]
     O --> P{Event type}
@@ -38,7 +38,7 @@ flowchart LR
 
 ### Rules in plain English → exact rules
 
-The desk speaks a rule; the offline parser turns it into the rule language with no AI call:
+The risk team writes a rule in English; the offline parser turns it into the rule language with no AI call:
 
 > If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM
 > was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest.
@@ -57,13 +57,13 @@ If the parser can't account for every word, it refuses rather than guess, and th
 | File | What it does |
 |---|---|
 | `app/main.py` | HTTP layer: JSON parsing, validation order, session routing |
-| `app/validation.py` | Every 400 error of Problem Statement §8.4 |
-| `app/session.py` | One night: seq ordering, gap timeout, duplicates, ledger, holds, freezes, verdicts, the decision pipeline (§10.2) |
+| `app/validation.py` | Request validation: every `400` error (malformed JSON, missing or invalid fields, unknown type, session or account) |
+| `app/session.py` | One night: seq ordering, gap timeout, duplicates, ledger, holds, freezes, verdicts, the decision pipeline |
 | `app/keywords.py` | The whole keyword table: event fields, built-in facts, every feature |
 | `app/engine.py` | Condition evaluation (strict types, missing facts) and ruleset execution |
 | `app/parser.py` | Offline parser: English rule text → compiled rule with no AI call; gives up when unsure |
 | `app/compiler.py` | Hybrid compiler: cache → offline parser → Claude, with validation, majority vote and a cache |
-| `app/seed_cache.json` | Compiled forms of the Night 0 texts (taken from the Rule Language PDF) |
+| `app/seed_cache.json` | Known-good compiled forms of the sample night's rule texts |
 
 ## How it works
 
@@ -72,28 +72,28 @@ If the parser can't account for every word, it refuses rather than guess, and th
   - A missing seq is given up after `gap_timeout_ms`, and a late copy of it gets `409 STALE_SEQ`.
   - Duplicates get the stored response; a different payload gets `409 PAYLOAD_MISMATCH`. `received_at` is ignored when comparing.
 - **Concurrency.** Everything runs in one asyncio loop, and a night is processed one event at a time, so a rush of requests on one account can never overdraw it. Run **one worker**: all state is in memory.
-- **Rules.** `SESSION_START` and `RULES_UPDATE` are ACKed at once (the expected answer is always the ACK, Rule Language §1.8), and compiling starts in the background.
+- **Rules.** `SESSION_START` and `RULES_UPDATE` are ACKed at once (a ruleset that fails to compile never fails the request), and compiling starts in the background.
   - The next money-out event waits for the compile, but **never more than 5 s** (`NW_COMPILE_BUDGET`). Compiling counts toward the 8 s limit of the requests waiting on it.
   - Rules that are late or fail are left out, and the rest of the new ruleset goes live. A late rule is added as soon as it finishes compiling.
-  - If no rule compiles at all, the previous ruleset stays in force (or the default, after `SESSION_START`), as §1.8 says.
+  - If no rule compiles at all, the previous ruleset stays in force (or the default, after `SESSION_START`).
   - Disabled rules are never compiled.
 - **Compiler.** Each enabled rule text tries, in order: the cache, then the offline parser, then Claude.
-  - **Offline parser** (`app/parser.py`). A deterministic parser for the desk's conventions (§1.7): outcome words, grouping words (`both … and`, `either … or`, `any one of these:`, `three things come together:`, `it is not the case that`), boundary phrases, quoted values, named types, empty lists, enum words, and phrase → keyword matching for every event field, built-in fact and feature. It needs no API key and runs in about a millisecond.
+  - **Offline parser** (`app/parser.py`). A deterministic parser for the rule-writing conventions: outcome words, grouping words (`both … and`, `either … or`, `any one of these:`, `three things come together:`, `it is not the case that`), boundary phrases, quoted values, named types, empty lists, enum words, and phrase → keyword matching for every event field, built-in fact and feature. It needs no API key and runs in about a millisecond.
   - It **fails closed**: if any word is unaccounted for, a phrase matches zero or several keywords, or the sentence can be grouped more than one way, it returns nothing and the text goes to Claude. So unknown concepts (`UNDEFINED:…`) are always left to Claude.
   - **Claude** handles everything else (`claude-opus-5-5`, effort `low`). Two samples run in parallel, and a third breaks a disagreement.
   - The output is validated strictly: known keywords, operators and value types.
   - Results are cached by text in memory and in `data/compiled_cache.json`, so a repeated text always compiles the same way and costs nothing.
   - Things the keyword table doesn't define compile to `UNDEFINED:…` facts, which read as missing.
 
-### Checked against the spec
+### Design notes
 
-- Duplicates: same `seq` and payload; `received_at` is network timing (§7.2), so it is ignored when comparing.
-- A lost seq is given up `gap_timeout_ms` after a later event is waiting (§6.2); its late copy gets `409 STALE_SEQ`.
-- A failed ruleset never answers 422: the ACK is always the expected answer (§1.8).
+- Duplicates: same `seq` and payload; `received_at` is network timing, so it is ignored when comparing.
+- A lost seq is given up `gap_timeout_ms` after a later event is waiting; its late copy gets `409 STALE_SEQ`.
+- A ruleset that fails to compile is still acknowledged with `ACK`; the night carries on with the previous rules.
 
-### Assumption to check
+### When several rules match
 
-When several matched rules disagree, the final decision is the most severe one (DECLINE > HOLD > APPROVE). `reason_codes` is then the list of matched reasons in evaluation order, without duplicates and without `NONE`, or `["NONE"]` if no reason remains. The spec does not define this combination outright.
+When several matched rules disagree, the final decision is the most severe one (DECLINE > HOLD > APPROVE). `reason_codes` is then the list of matched reasons in evaluation order, without duplicates and without `NONE`, or `["NONE"]` if no reason remains. This is a design choice.
 
 ## Run locally
 
@@ -107,10 +107,10 @@ Test:
 
 ```bash
 .venv/bin/python -m pytest -q
-.venv/bin/python tests/replay.py ../Night_Watch_Night_0.json http://127.0.0.1:8000
+.venv/bin/python tests/replay.py path/to/night.json http://127.0.0.1:8000
 ```
 
-GitHub Actions runs the tests on every push. The replay needs the contest's Night 0 file, which is not in this repo.
+GitHub Actions runs the tests on every push. The replay needs a night file in the replay format, which is not included in this repo.
 
 Settings (environment variables):
 
@@ -122,7 +122,7 @@ Settings (environment variables):
 | `NW_CACHE` | `data/compiled_cache.json` | Where compiled rules are cached on disk |
 | `NW_COMPILE_BUDGET` | `5.0` | Max seconds a ruleset compiles before money events go ahead |
 | `NW_PARSER` | `1` | `0` turns the offline parser off (Claude only) |
-| `NW_SEED` | `1` | `0` skips the seeded Night 0 answers (useful to test the parser alone) |
+| `NW_SEED` | `1` | `0` skips the seeded compiled rules (useful to test the parser alone) |
 
 ## Deploy
 
